@@ -75,19 +75,32 @@ pub fn clone_remote(url: &str, target: &Path, git_args: &[OsString]) -> Result<(
     }
     if !is_worktree_root(target)? {
         bail!(
-            "git clone did not create a Git working tree at {}",
+            "git clone did not create a Git working tree at {} (bare and mirror clones are not supported); move or remove the destination if it exists before retrying",
             target.display()
         );
     }
     Ok(())
 }
 
-fn is_worktree_root(target: &Path) -> Result<bool> {
+pub fn is_worktree_root(target: &Path) -> Result<bool> {
     // Match Projj's discovery rule and allow a .git file from --separate-git-dir.
     if !target.join(".git").exists() {
         return Ok(false);
     }
-    let result = Command::new("git")
+    // Git itself lists environment variables tied to the caller's repository.
+    // Clear them for validation only, so a hook's GIT_DIR (or GIT_WORK_TREE)
+    // cannot redirect the check away from the new repository.
+    let local_env = Command::new("git")
+        .args(["rev-parse", "--local-env-vars"])
+        .output()?;
+    if !local_env.status.success() {
+        bail!("git rev-parse --local-env-vars failed");
+    }
+    let mut command = Command::new("git");
+    for name in String::from_utf8_lossy(&local_env.stdout).lines() {
+        command.env_remove(name);
+    }
+    let result = command
         .current_dir(target)
         .args(["rev-parse", "--is-inside-work-tree", "--show-prefix"])
         .output()?;

@@ -41,15 +41,14 @@ pub fn run(repo_arg: &str, git_args: &[OsString]) -> Result<()> {
     let repo_key = info.rel_path();
 
     if target.exists() {
+        if !git::is_worktree_root(&target)? {
+            bail!(
+                "{} already exists but is not a Git working tree; move or remove it before retrying",
+                target.display()
+            );
+        }
         eprintln!("📁 {} already exists", target.display());
         return Ok(());
-    }
-
-    if git_args
-        .iter()
-        .any(|arg| arg == "--bare" || arg == "--mirror")
-    {
-        bail!("projj add does not support bare or mirror clones");
     }
 
     hook::run_hooks(&config, "pre_add", &repo_key, &target)?;

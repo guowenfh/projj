@@ -305,7 +305,15 @@ fn test_version() {
 #[test]
 fn test_add_existing_repo() {
     let base = tempfile::tempdir().unwrap();
-    create_repo(base.path(), "github.com", "popomore", "projj");
+    let target = base.path().join("github.com/popomore/projj");
+    fs::create_dir_all(&target).unwrap();
+    Command::new("git")
+        .current_dir(&target)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .arg("init")
+        .assert()
+        .success();
 
     let home = tempfile::tempdir().unwrap();
     let projj_dir = home.path().join(".projj");
@@ -335,7 +343,7 @@ fn test_add_shallow_clone_with_separate_git_dir() {
     assert_add_shallow_clone(true);
 }
 
-fn assert_add_shallow_clone(separate_git_dir: bool) {
+fn setup_clone_fixture() -> TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("source repo");
     fs::create_dir(&src).unwrap();
@@ -385,6 +393,11 @@ tasks = ["git rev-list --count HEAD > post-add-count"]
     )
     .unwrap();
 
+    tmp
+}
+
+fn fixture_add(tmp: &TempDir) -> Command {
+    let src = tmp.path().join("source repo");
     // Projj keeps the URL's host/owner/repo layout; Git rewrites the transport
     // for this process only. file:// makes Git honor --depth for a local source.
     let url = "https://example.invalid/owner/repo.git";
@@ -395,17 +408,30 @@ tasks = ["git rev-list --count HEAD > post-add-count"]
     add.env_remove("GIT_INDEX_FILE");
     add.env("GIT_CONFIG_GLOBAL", tmp.path().join("empty-gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", rewrite)
         .env("GIT_CONFIG_VALUE_0", url)
-        .args(["add", url, "--", "--depth", "1"]);
+        .current_dir(tmp.path())
+        .args(["add", url]);
+    add
+}
+
+fn fixture_target(tmp: &TempDir) -> std::path::PathBuf {
+    tmp.path().join("base/example.invalid/owner/repo")
+}
+
+fn assert_add_shallow_clone(separate_git_dir: bool) {
+    let tmp = setup_clone_fixture();
+    let mut add = fixture_add(&tmp);
+    add.args(["--", "--depth", "1"]);
     if separate_git_dir {
         add.arg("--separate-git-dir")
             .arg(tmp.path().join("git data"));
     }
     add.assert().success();
 
-    let target = base.join("example.invalid/owner/repo");
+    let target = fixture_target(&tmp);
     if separate_git_dir {
         assert!(target.join(".git").is_file());
     }
@@ -414,8 +440,9 @@ tasks = ["git rev-list --count HEAD > post-add-count"]
         .assert()
         .success()
         .stdout(predicate::str::contains("example.invalid/owner/repo"));
-    git()
+    Command::new("git")
         .current_dir(&target)
+        .env_remove("GIT_INDEX_FILE")
         .args(["rev-list", "--count", "HEAD"])
         .assert()
         .success()
@@ -475,28 +502,131 @@ tasks = ["touch post-add-ran"]
 
 #[test]
 fn test_add_rejects_bare_and_mirror_clones() {
-    let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().join("base");
-    let projj_dir = tmp.path().join(".projj");
-    fs::create_dir(&projj_dir).unwrap();
-    fs::write(
-        projj_dir.join("config.toml"),
-        format!("base = \"{}\"\n", toml_path(&base)),
-    )
-    .unwrap();
-
     for flag in ["--bare", "--mirror"] {
-        projj_cmd(tmp.path())
-            .env("GIT_ALLOW_PROTOCOL", "")
-            .args(["add", "owner/repo", "--", flag])
+        let tmp = setup_clone_fixture();
+        let target = fixture_target(&tmp);
+        fixture_add(&tmp)
+            .args(["--", flag])
             .assert()
             .failure()
             .stderr(predicate::str::contains(
-                "does not support bare or mirror clones",
+                "did not create a Git working tree",
             ))
             .stderr(predicate::str::contains("Added").not());
-        assert!(!base.exists());
+
+        // Git may create an unmanaged directory. Never delete it implicitly
+        // or treat it as an already-added working tree on retry.
+        assert!(target.join("HEAD").is_file());
+        assert!(!target.join("post-add-count").exists());
+        fixture_add(&tmp)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("not a Git working tree"));
+        assert!(target.join("HEAD").is_file());
     }
+}
+
+#[test]
+fn test_add_clone_option_value_named_bare() {
+    let tmp = setup_clone_fixture();
+    fs::create_dir(tmp.path().join("--bare")).unwrap();
+    fs::write(tmp.path().join("--bare/description"), "custom template").unwrap();
+
+    fixture_add(&tmp)
+        .args(["--", "--template", "--bare", "--depth", "1"])
+        .assert()
+        .success();
+    let target = fixture_target(&tmp);
+    assert_eq!(
+        fs::read_to_string(target.join(".git/description")).unwrap(),
+        "custom template"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("post-add-count"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+}
+
+#[test]
+fn test_add_validation_ignores_inherited_git_dir() {
+    let tmp = setup_clone_fixture();
+    let target = fixture_target(&tmp);
+
+    // Use a marker hook, so the test isolates worktree validation rather
+    // than changing the environment of user-defined hooks.
+    let config = tmp.path().join(".projj/config.toml");
+    let contents = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        contents.replace("git rev-list --count HEAD", "echo 1"),
+    )
+    .unwrap();
+    fixture_add(&tmp)
+        .env("GIT_DIR", tmp.path().join("missing-git-dir"))
+        .args(["--", "--depth", "1"])
+        .assert()
+        .success();
+    assert!(target.join(".git").is_dir());
+    assert_eq!(
+        fs::read_to_string(target.join("post-add-count"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    fixture_add(&tmp)
+        .env("GIT_DIR", tmp.path().join("missing-git-dir"))
+        .env("GIT_WORK_TREE", tmp.path().join("wrong-worktree"))
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("already exists"));
+}
+
+#[test]
+fn test_add_invalid_existing_target_preserves_files_and_skips_hooks() {
+    let tmp = setup_clone_fixture();
+    let target = fixture_target(&tmp);
+    fs::create_dir_all(target.join(".git")).unwrap();
+    fs::write(target.join("keep.txt"), "user data").unwrap();
+    fixture_add(&tmp)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a Git working tree"))
+        .stderr(predicate::str::contains("Added").not());
+    assert_eq!(
+        fs::read_to_string(target.join("keep.txt")).unwrap(),
+        "user data"
+    );
+    assert!(!target.join("post-add-count").exists());
+}
+
+#[test]
+fn test_add_external_worktree_rejected_on_retry() {
+    let tmp = setup_clone_fixture();
+    let target = fixture_target(&tmp);
+    let external = tmp.path().join("external-worktree");
+    fs::create_dir(&external).unwrap();
+    fs::write(external.join("keep.txt"), "user data").unwrap();
+    fixture_add(&tmp)
+        .args(["--", "-c"])
+        .arg(format!("core.worktree={}", toml_path(&external)))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "did not create a Git working tree",
+        ))
+        .stderr(predicate::str::contains("Added").not());
+    assert!(target.join(".git").exists());
+    assert!(!target.join("post-add-count").exists());
+    fixture_add(&tmp)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a Git working tree"));
+    assert_eq!(
+        fs::read_to_string(external.join("keep.txt")).unwrap(),
+        "user data"
+    );
 }
 
 // ── projj add (local move) ──
@@ -639,7 +769,15 @@ fn test_find_case_insensitive() {
 #[test]
 fn test_add_existing_skips_hooks() {
     let base = tempfile::tempdir().unwrap();
-    create_repo(base.path(), "github.com", "popomore", "projj");
+    let target = base.path().join("github.com/popomore/projj");
+    fs::create_dir_all(&target).unwrap();
+    Command::new("git")
+        .current_dir(&target)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .arg("init")
+        .assert()
+        .success();
 
     let home = tempfile::tempdir().unwrap();
     let projj_dir = home.path().join(".projj");
